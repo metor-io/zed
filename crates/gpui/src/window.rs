@@ -6119,10 +6119,14 @@ impl Window {
                 self.dispatch_mouse_event(&long_press, cx);
                 if started {
                     let claimed = self.default_prevented;
-                    self.touch_gestures.resolve_long_press(claimed);
                     if !claimed {
                         self.long_press_capture = None;
                     }
+                    // A press no listener claimed opens what a secondary click would. Releasing a
+                    // press that opened something mustn't also tap whatever it opened.
+                    let opened =
+                        !claimed && self.dispatch_secondary_click(long_press.start_position, cx);
+                    self.touch_gestures.resolve_long_press(claimed || opened);
                 }
                 if ended {
                     self.long_press_capture = None;
@@ -6157,6 +6161,38 @@ impl Window {
                 window.schedule_touch_momentum_tick();
             }
         });
+    }
+
+    /// Delivers a long press that nothing claimed as a secondary click where it started, and
+    /// returns whether a listener handled the press by stopping propagation or preventing default.
+    ///
+    /// Touch screens have no other way to make a secondary click, so without this, context
+    /// menus and other right-click actions are unreachable on them. A listener that wants the
+    /// long press itself, as tooltips do, claims it with `prevent_default` first.
+    fn dispatch_secondary_click(&mut self, position: Point<Pixels>, cx: &mut App) -> bool {
+        let modifiers = self.modifiers;
+        let down = crate::MouseDownEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Right,
+            position,
+            modifiers,
+            click_count: 1,
+        };
+        self.mouse_position = position;
+        cx.propagate_event = true;
+        self.default_prevented = false;
+        self.dispatch_mouse_event(&down, cx);
+        let handled = !cx.propagate_event || self.default_prevented;
+        cx.propagate_event = true;
+        self.default_prevented = false;
+        self.dispatch_mouse_event(&up, cx);
+        handled
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
@@ -9924,6 +9960,117 @@ mod tests {
                 bounds.left().0 as i32..bounds.right().0 as i32
             })
             .collect()
+    }
+
+    #[gpui::test]
+    fn unclaimed_long_press_is_a_secondary_click(cx: &mut TestAppContext) {
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let presses = presses.clone();
+            move |_, _| PressTarget {
+                presses,
+                menu: true,
+            }
+        });
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        cx.executor().advance_clock(Duration::from_millis(501));
+        cx.executor().run_until_parked();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+
+        // The menu opened where the press started, and lifting the finger didn't also tap.
+        assert_eq!(
+            presses.borrow().as_slice(),
+            [(MouseButton::Right, point(px(10.), px(0.)))]
+        );
+    }
+
+    #[gpui::test]
+    fn long_press_without_a_menu_still_taps(cx: &mut TestAppContext) {
+        let presses = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.add_window({
+            let presses = presses.clone();
+            move |_, _| PressTarget {
+                presses,
+                menu: false,
+            }
+        });
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+        cx.executor().advance_clock(Duration::from_millis(501));
+        cx.executor().run_until_parked();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 10.);
+
+        let buttons: Vec<_> = presses.borrow().iter().map(|(b, _)| *b).collect();
+        assert_eq!(buttons, [MouseButton::Right, MouseButton::Left]);
+    }
+
+    #[gpui::test]
+    fn claimed_long_press_is_not_a_secondary_click(cx: &mut TestAppContext) {
+        let secondary = Rc::new(Cell::new(false));
+        let window = cx.add_window({
+            let secondary = secondary.clone();
+            move |_, _| ClaimingTarget { secondary }
+        });
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 0.);
+        cx.executor().advance_clock(Duration::from_millis(501));
+        cx.executor().run_until_parked();
+        dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 0.);
+
+        assert!(!secondary.get());
+    }
+
+    /// Claims every long press, as a tooltip does, and notes any secondary click.
+    struct ClaimingTarget {
+        secondary: Rc<Cell<bool>>,
+    }
+
+    impl Render for ClaimingTarget {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let secondary = self.secondary.clone();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    window.on_mouse_event(|event: &LongPressEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble && event.phase == TouchPhase::Started {
+                            window.prevent_default();
+                        }
+                    });
+                    let secondary = secondary.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
+                        if event.button == MouseButton::Right {
+                            secondary.set(true);
+                        }
+                    });
+                },
+            )
+        }
+    }
+
+    /// A full-window target recording mouse-down buttons and positions. With `menu`, a
+    /// secondary click opens a "menu": it stops propagation, as context-menu handlers do.
+    struct PressTarget {
+        presses: Rc<RefCell<Vec<(MouseButton, Point<Pixels>)>>>,
+        menu: bool,
+    }
+
+    impl Render for PressTarget {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let (left, right) = (self.presses.clone(), self.presses.clone());
+            let menu = self.menu;
+            div()
+                .id("press-target")
+                .size_full()
+                .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                    left.borrow_mut().push((MouseButton::Left, event.position));
+                })
+                .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                    right
+                        .borrow_mut()
+                        .push((MouseButton::Right, event.position));
+                    if menu {
+                        cx.stop_propagation();
+                    }
+                })
+        }
     }
 
     fn dispatch_touch<T: 'static>(
